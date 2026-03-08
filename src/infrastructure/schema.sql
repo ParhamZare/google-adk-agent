@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_conv_history_user_agent
 -- -----------------------------------------------
 INSERT INTO agent_configs (agent_id, name, provider, model, temperature, system_prompt, tools)
 VALUES
-    (gen_random_uuid(), 'General Assistant', 'google', 'models/gemini-2.0-flash', 0.5, 'You are a helpful general assistant.', '[]'),
-    (gen_random_uuid(), 'Research Agent', 'google', 'models/gemini-2.5-pro', 0.2, 'You are a precise research agent. Cite sources accurately.', '["web_search"]'),
-    (gen_random_uuid(), 'Creative Writer', 'openai', 'gpt-4o', 0.8, 'You write engaging marketing copy and creative content.', '[]')
+    (gen_random_uuid(), 'General Assistant', 'google', 'gemini-2.5-flash', 0.5, 'You are a helpful general assistant.', '[]'),
+    (gen_random_uuid(), 'Research Agent', 'google', 'gemini-2.5-flash', 0.2, 'You are a precise research agent. Cite sources accurately.', '["web_search"]'),
+    (gen_random_uuid(), 'Creative Writer', 'google', 'gemini-2.5-flash', 0.8, 'You write engaging marketing copy and creative content.', '[]')
 ON CONFLICT DO NOTHING;

@@ -11,7 +11,7 @@
  */
 
 import { Worker, type Job } from 'bullmq';
-import { LlmAgent, Runner, InMemorySessionService } from '@google/adk/agents';
+import { LlmAgent, Runner, InMemorySessionService, isFinalResponse, createEvent } from '@google/adk';
 import { getAgentConfig, logTokenUsage } from '../infrastructure/postgres.js';
 import { publishResult } from '../infrastructure/redis.js';
 import { assembleContext, saveConversationTurn, estimateTokens } from '../agents/context.assembler.js';
@@ -63,7 +63,7 @@ async function processAgentTask(job: Job<RoutedTask>): Promise<void> {
     // 3. Build the ADK LlmAgent dynamically from database config
     const modelString = resolveModelString(config.provider, config.model);
     const agent = new LlmAgent({
-        name: config.name,
+        name: config.name.replace(/\s+/g, '_'), // Fix: Identifier must not have spaces
         model: modelString,
         instruction: config.system_prompt,
     });
@@ -72,7 +72,7 @@ async function processAgentTask(job: Job<RoutedTask>): Promise<void> {
     const sessionService = new InMemorySessionService();
     const session = await sessionService.createSession({
         appName: 'adk-v3',
-        userId,
+        userId: user_id,
     });
 
     const runner = new Runner({
@@ -84,9 +84,13 @@ async function processAgentTask(job: Job<RoutedTask>): Promise<void> {
     // Inject prior context turns into the session
     if (history.length > 0) {
         for (const turn of history) {
-            await sessionService.appendEvent(session, {
-                author: turn.role === 'user' ? 'user' : agent.name,
-                content: turn,
+            await sessionService.appendEvent({
+                session,
+                event: createEvent({
+                    author: turn.role === 'user' ? 'user' : agent.name,
+                    content: { role: turn.role, parts: turn.parts },
+                    invocationId: 'history-bootstrap',
+                }),
             });
         }
     }
@@ -96,19 +100,26 @@ async function processAgentTask(job: Job<RoutedTask>): Promise<void> {
     let inputTokens = 0;
     let outputTokens = 0;
 
-    for await (const event of runner.runAsync({
-        userId,
-        sessionId: session.id,
-        newMessage: { role: 'user', parts: [{ text }] },
-    })) {
-        if (event.isFinalResponse() && event.content?.parts?.[0]?.text) {
-            responseText = event.content.parts[0].text;
+    try {
+        for await (const event of runner.runAsync({
+            userId: user_id,
+            sessionId: session.id,
+            newMessage: { role: 'user', parts: [{ text }] },
+        })) {
+            // Capture final text response
+            if (isFinalResponse(event) && event.content?.parts?.[0]?.text) {
+                responseText = event.content.parts[0].text;
+            }
+            // Capture token usage if available in the event
+            if (event.usageMetadata) {
+                inputTokens += event.usageMetadata.promptTokenCount || 0;
+                outputTokens += event.usageMetadata.candidatesTokenCount || 0;
+            }
         }
-        // Capture token usage if available in the event
-        if (event.usageMetadata) {
-            inputTokens += event.usageMetadata.promptTokenCount || 0;
-            outputTokens += event.usageMetadata.candidatesTokenCount || 0;
-        }
+    } catch (err: any) {
+        console.error(`[Agent Worker] Error running agent ${agent_id}:`, err);
+        // Fallback message so the user isn't ghosted
+        responseText = `⚠️ I encountered an internal error while processing your request: ${err.message || 'Unknown error'}. Please try again later or contact support.`;
     }
 
     if (!responseText) {

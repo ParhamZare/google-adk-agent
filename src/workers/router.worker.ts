@@ -22,7 +22,7 @@ const bullmqConnection = {
 
 // Small cheap model for intent classification only
 const genai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
-const CLASSIFIER_MODEL = 'gemini-2.0-flash-lite';
+const CLASSIFIER_MODEL = 'gemini-2.5-flash'; // Updated from lite to fix 404
 
 // Known intent categories → agent name mappings
 // These map from classified intent to the `name` field in agent_configs table

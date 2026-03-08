@@ -19,7 +19,7 @@ const genai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
 
 // Threshold: only summarize if output exceeds this token count
 const SUMMARIZE_THRESHOLD_TOKENS = 300;
-const SUMMARIZER_MODEL = 'gemini-2.0-flash-lite'; // Cheapest model for compression
+const SUMMARIZER_MODEL = 'gemini-2.5-flash'; // Updated from lite to fix 404
 
 /**
  * Summarize a raw MCP tool result into a compact natural-language description.

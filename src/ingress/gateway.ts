@@ -55,7 +55,9 @@ function validateTelegramHmac(secret: string, token: string | undefined): boolea
 // -----------------------------------------------
 
 app.post('/webhook/telegram/:bot_id', async (req: Request, res: Response) => {
-    const { bot_id } = req.params;
+    const raw_bot_id = req.params.bot_id;
+    const bot_id = Array.isArray(raw_bot_id) ? raw_bot_id[0] : raw_bot_id;
+    console.log(`[Gateway] RECV: bot_id=${bot_id} | IP=${req.ip}`);
 
     // 1. Look up bot binding from DB
     const binding = await getBotBinding(bot_id);
@@ -97,7 +99,7 @@ app.get('/health', (_req: Request, res: Response) => {
 // -----------------------------------------------
 
 export async function startResultDispatcher(): Promise<void> {
-    let lastId = '$'; // Only process new results from this point
+    let lastId = '0'; // Process backlogged messages first
     console.log('[Dispatcher] Listening for completed task results...');
 
     while (true) {
@@ -124,6 +126,7 @@ export async function startResultDispatcher(): Promise<void> {
 }
 
 async function dispatchReply(result: TaskResult): Promise<void> {
+    console.log(`[Dispatcher] Routing reply for task: ${result.task_id} to ${result.channel_id}`);
     const binding = await getBotBinding(result.channel_id);
     if (!binding) {
         console.warn(`[Dispatcher] No binding for channel_id: ${result.channel_id}`);
@@ -147,6 +150,8 @@ async function sendTelegramMessage(botToken: string, chatId: string, text: strin
 
     if (!res.ok) {
         console.error(`[Dispatcher] Telegram send failed: ${res.statusText}`);
+    } else {
+        console.log(`[Dispatcher] Telegram message sent successfully to chatId: ${chatId}`);
     }
 }
 
