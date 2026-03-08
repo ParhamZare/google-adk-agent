@@ -1,0 +1,42 @@
+{
+  "name": "adk",
+  "version": "1.0.0",
+  "description": "V3 Multi-Agent System powered by Google ADK",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "start": "node --import tsx/esm src/index.ts",
+    "dev": "node --watch --import tsx/esm src/index.ts",
+    "adk:run": "npx adk run agent.ts",
+    "adk:web": "npx adk web",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:phase1": "vitest run src/infrastructure/",
+    "test:phase2": "vitest run src/ingress/ src/workers/router.worker.test.ts",
+    "test:phase3": "vitest run src/workers/agent.worker.test.ts src/agents/",
+    "test:phase4": "vitest run src/tools/"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@google/adk": "^0.4.0",
+    "@google/adk-devtools": "^0.4.0",
+    "bullmq": "^5.70.4",
+    "express": "^5.2.1",
+    "ioredis": "^5.10.0",
+    "pg": "^8.20.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/pg": "^8.18.0",
+    "@types/supertest": "^7.2.0",
+    "@vitest/coverage-v8": "^4.0.18",
+    "supertest": "^7.2.2",
+    "vitest": "^4.0.18"
+  }
+}

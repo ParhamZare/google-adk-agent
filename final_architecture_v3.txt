@@ -1,0 +1,249 @@
+MULTI-AGENT SYSTEM
+Final Architecture
+v3.0 — Production Design
+
+Document Summary
+This document describes a production-grade multi-agent system architecture that addresses the critical weaknesses common in naive agent designs: unbounded token consumption, shared mutable state, missing resilience patterns, and absent security boundaries.
+The architecture consists of 7 layers, each with a single clear responsibility, communicating through a message bus rather than direct calls. Agents are stateless, memory is tiered and namespaced, and all external tool calls are protected by circuit breakers.
+Key metrics vs baseline architecture:
+Metric
+Baseline
+v3.0 (warm)
+Tokens per request
+~13,000
+~3,850
+Router model cost
+High (full model)
+10-15x cheaper
+Resilience on tool failure
+Worker hangs
+Circuit breaker, fast fail
+Agent state
+In-memory, stale risk
+Stateless per request
+Memory isolation
+Full isolation
+Tiered: global/task/private
+Security boundary
+None specified
+HMAC + whitelist + versioned
+
+1. Architecture Layers
+The system is composed of 7 independent layers. Each has a single responsibility and communicates exclusively through the message bus or defined interfaces.
+Layer 01 — INGRESS LAYER
+Purpose: First line of defense. Validates all incoming requests before anything touches internal systems.
+Webhook Gateway
+Validates HMAC signatures per source (Telegram, Gmail, Jira). Normalizes all payloads into a unified internal MessageEvent schema. Rejects unauthenticated requests with 401 before they reach the queue.
+Rate Limiter
+Per-user token bucket algorithm. Prevents queue flooding from any single source. Returns 429 with Retry-After header — never silently drops requests.
+Source Adapters
+Thin adapter functions per channel. Translate native payloads into the internal MessageEvent schema. Zero business logic — pure translation only.
+
+Layer 02 — MESSAGE BUS
+Purpose: The spine of the entire system. All inter-layer communication flows through queues — never direct function calls.
+inbox.raw (Redis Stream)
+All validated messages land here. Append-only log. Consumer groups allow N router workers to process in parallel without duplication.
+task.routed (BullMQ)
+Router writes classified tasks here: agent_id, task_id, priority, source metadata. BullMQ handles retries, backoff, delays, and dead-letter automatically.
+task.results (Redis Stream)
+Completed agent outputs land here. Webhook Gateway reads this stream and dispatches responses back to source channels.
+Dead Letter Queue
+Failed jobs after max retry exhaustion. Hooks to PagerDuty/Slack for alerting. Manual replay capability via admin UI. Nothing is silently lost.
+
+Layer 03 — ROUTER WORKER
+Purpose: Lightweight classification only. Uses the cheapest viable LLM. Never touches tools, history, or memory — just intent → agent_id.
+Intent Classifier
+Uses smallest viable LLM (Claude Haiku / Gemini Flash Lite). Strictly: classify intent from N predefined categories. ~500 tokens per call maximum. No tool use.
+Agent Selector
+Maps intent → agent_id using a routing table in Redis. Falls back to default agent on no match. This step uses zero LLM calls — pure lookup.
+Task Context Builder
+Creates task:{task_id} namespace in Qdrant. Writes initial shared context: user_id, source, goal summary. All participating agents inherit this namespace.
+
+Layer 04 — AGENT WORKER POOL
+Purpose: Stateless workers. Config fetched per request. Context is always bounded. Memory queried before any tool call.
+Config Registry
+Agent configs stored versioned in Postgres. Hot-cached in Redis with 60s TTL. Workers fetch on each task — stale in-memory state is impossible.
+Context Assembler
+Builds LLM prompt from: rolling summary (max 300 tokens) + last 3 conversation turns + task context + top memory results. Hard cap: 4,000 tokens input budget enforced.
+Memory Query Router
+Fan-out query to all 3 memory tiers simultaneously: global, task:{id}, private:{agent}:{user}. Merges results, deduplicates by content hash, re-ranks by recency x confidence.
+Tool Executor
+Checks circuit breaker state before every tool call. 10s hard timeout per call. Summarizes raw MCP output (via cheap model) before inserting into LLM context. Never passes raw JSON.
+Memory Writer
+Post-task: extracts high-confidence facts to global tier. Writes reasoning trace to private tier. Promotes task-scoped memories to global if confidence > 0.85.
+
+Layer 05 — THREE-TIER MEMORY
+Purpose: Solves the collaboration vs isolation tradeoff. Agents share knowledge globally, collaborate per-task, maintain personal context privately.
+Global Namespace (Qdrant)
+Entities, facts, research outputs shared across all agents. Write is confidence-gated (threshold >= 0.75). Conflict resolution: recency x confidence score wins. Entries archived on replacement — never hard deleted.
+Task Namespace (Qdrant)
+Shared scratchpad scoped to task_id. Created by Router Worker. TTL: 7 days post-completion. High-quality entries promoted to global on task close.
+Private Namespace (Qdrant)
+Agent reasoning traces, drafts, user-specific behavioral patterns. Scoped strictly to {user_id}:{agent_id}. Zero cross-agent readability enforced at query layer.
+Conversation Store (Postgres)
+Full raw conversation history for audit and compliance. Rolling summarizer runs every 5 turns, writes compressed summary back. LLM context always uses summary + recent turns — never raw history.
+
+Layer 06 — MCP TOOL SERVERS
+Purpose: Isolated Python services for external capabilities. Protected by circuit breakers. Output always summarized before reaching LLM context.
+Health Monitor
+Polls each MCP server every 15 seconds. Maintains circuit breaker state in Redis: CLOSED / OPEN / HALF-OPEN. Workers check state before every call — fail fast, never hang.
+Tool Result Summarizer
+All MCP responses pass through a summarization step before entering LLM context. 2,000 token raw search result becomes 200 token summary. Single biggest token saving in the system.
+MCP Server Registry
+Server URLs whitelisted in Postgres. Agent configs reference server_id — not raw URLs. Prevents SSRF attacks. Only admins can modify the registry.
+
+Layer 07 — OBSERVABILITY
+Purpose: Full end-to-end tracing. Token cost attribution per agent. Memory quality monitoring to detect wasted compute.
+OpenTelemetry
+Every worker emits spans: queue wait, config fetch, memory query, tool call, LLM call, total task duration. Trace IDs flow through all layers via message headers — full request lineage.
+Token Budget Tracker
+Every LLM call records: model, input tokens, output tokens, agent_id, task_id, timestamp. Aggregated in Postgres. Configurable daily budget alerts per agent and globally.
+Memory Quality Monitor
+Tracks memory hit rate per agent over time. Low hit rate signals an agent is re-discovering known facts — direct token waste. Feeds back into memory writing strategy review.
+
+
+2. Execution Flow
+A complete request lifecycle from source message to dispatched response:
+
+1. SOURCE
+User sends message on Telegram / Gmail / Jira triggers webhook.
+
+2. INGRESS
+Webhook Gateway validates HMAC signature. Normalizes payload to MessageEvent. Rate limiter checks per-user token bucket.
+
+3. QUEUE (inbox.raw)
+Validated message enqueued to Redis Stream. Append-only. Consumer group ensures exactly-once delivery to router workers.
+
+4. ROUTER WORKER
+Intent Classifier calls small LLM (~500 tokens). Classifies intent category. Agent Selector maps intent to agent_id via Redis routing table (no LLM call). Task Context Builder creates task:{task_id} namespace in Qdrant.
+
+5. QUEUE (task.routed)
+Router writes task to BullMQ with: agent_id, task_id, priority, source metadata, config_version_id.
+
+6. AGENT WORKER
+Fetches agent config from Redis cache (fallback to Postgres). Context Assembler builds bounded prompt (max 4,000 tokens). Memory Query Router fans out to all 3 tiers. Tool Executor runs MCP calls with circuit breaker protection. Memory Writer persists outputs post-task.
+
+7. QUEUE (task.results)
+Agent writes completed response to results stream.
+
+8. DISPATCH
+Webhook Gateway reads results stream. Routes response back to originating channel (Telegram API / Gmail send / Jira comment).
+
+
+3. Three-Tier Memory Model
+Memory isolation and collaboration are solved by a three-tier model. Every Qdrant query fans out across all accessible tiers, merges results, and returns a unified ranked list. The agent is unaware of tier boundaries.
+
+Tier
+Namespace
+Access
+Write Gate
+TTL
+GLOBAL
+global:{topic}
+All agents R/W
+Confidence >= 0.75
+30 days rolling
+TASK
+task:{task_id}
+Agents on task R/W
+Any agent on task
+7 days post-close
+PRIVATE
+{user}:{agent}:{session}
+Owning agent only
+Owning agent only
+90 days
+Conflict Resolution (Global Tier)
+	•	1. Query global namespace for similar vectors (cosine similarity > 0.85).
+	•	2. No match found → write new entry directly.
+	•	3. Match found, new confidence > existing confidence → archive existing entry, write new.
+	•	4. Match found, new confidence <= existing but newer timestamp → append as additional signal.
+	•	5. Lower confidence and older timestamp → discard silently.
+	•	6. RULE: Never hard delete. Always archive with timestamp. Enables full audit and rollback.
+
+4. Token Consumption Analysis
+Token cost reduction comes from five compounding strategies. The combined effect on a warm-cache request is approximately 3.4x reduction vs the baseline architecture.
+
+Strategy
+Baseline Tokens
+Revised Tokens
+Mechanism
+Router model (classification)
+~3,000
+~500
+Haiku/Flash Lite vs full model
+Context assembly (history)
+~5,000
+~950
+Rolling summary + last 3 turns only
+Tool results (warm memory hit)
+~2,000
+~400
+Pre-summarized global memory tier
+Tool results (cold, raw MCP)
+~2,000
+~400
+Post-MCP summarization step
+Agent execution context
+~3,000
+~2,000
+Hard 4,000 token input cap enforced
+TOTAL (warm cache)
+~13,000
+~3,850
+3.4x reduction
+TOTAL (cold start)
+~13,000
+~6,950
+1.9x reduction
+
+5. Architectural Decision Log
+Every non-obvious decision in this architecture has a specific reason and known tradeoff. These are documented here for future maintainers.
+
+Decision
+Rationale
+Known Tradeoff
+Stateless agents (per-request instantiation)
+No shared mutable state bugs. Horizontal scaling is trivial. Stale in-memory config is architecturally impossible.
+⚠ ~50-100ms config fetch latency per request (mitigated by Redis cache TTL 60s)
+Redis Streams as message bus
+Consumer groups prevent duplicate processing. Append-only enables message replay. BullMQ adds priority queues, exponential backoff, and dead-letter out of the box.
+⚠ Operational overhead vs direct function calls. Requires Redis cluster for HA.
+Separate router worker using small LLM
+Intent classification does not require reasoning capability. Using Haiku vs Sonnet saves 10-15x tokens at scale on every single request. Router has zero tool access.
+⚠ Two-hop latency instead of one. Adds one queue round-trip (~10-30ms).
+Three-tier memory with global namespace
+Fully isolated memory means agents repeatedly re-discover the same facts. Global tier enables knowledge sharing. Task tier enables collaboration. Private tier preserves personalization.
+⚠ Conflict resolution logic adds implementation complexity. Global namespace requires write governance.
+Tool result summarization before LLM context
+Raw MCP JSON responses are 1,500-4,000 tokens. Post-summarization: 150-400 tokens. This is the single highest-impact token reduction in the entire system.
+⚠ Additional LLM call per tool use (use cheapest model — Haiku class). Adds ~200-400ms per tool call.
+Circuit breaker on all MCP servers
+Without this, a downed tool server causes agent workers to hang for up to 10s timeout, backing up the queue. Circuit breaker fails fast, workers degrade gracefully, queue stays healthy.
+⚠ Additional Redis state to maintain. Requires tuning failure thresholds per server.
+Versioned agent configs in Postgres
+Agent configs change over time. Without versioning, a config change mid-task corrupts ongoing task context. Task logs reference config_version_id enabling exact reproduction of any historical run.
+⚠ Schema migrations required on config structure changes. Slight complexity in config loading.
+Conversation summarization every 5 turns
+Raw history grows unbounded. Without summarization, long conversations exceed context windows or waste tokens on irrelevant history. LLM never receives more than ~4k tokens of history context.
+⚠ Summarization compresses older turns and may lose nuance. Mitigation: private memory namespace retains full behavioral patterns per user.
+MCP URL whitelist — no user-provided URLs
+Allowing arbitrary MCP endpoints is an SSRF (Server-Side Request Forgery) attack surface. Agents reference server_id from a Postgres-managed whitelist. Users configure which whitelisted servers an agent uses.
+⚠ Less flexibility for advanced users. Mitigation: admin UI for whitelist management.
+OpenTelemetry + per-agent token tracking
+Without per-agent token attribution, cost control is impossible. Budget alerts prevent runaway spend from a single misconfigured agent. Memory hit rate monitoring catches token waste early.
+⚠ Telemetry adds 5-10ms overhead per call. Requires collector infrastructure (Jaeger/Grafana Tempo).
+
+6. Summary
+This architecture is designed to be genuinely production-ready, not just conceptually clean. The key principles that make it work at scale:
+
+	•	Message bus as the spine — every layer is decoupled, scalable, and observable independently.
+	•	Stateless agents — no shared mutable state means horizontal scaling is trivially safe.
+	•	Tiered memory — global knowledge is shared, task knowledge is collaborative, private knowledge is isolated.
+	•	Small model for routing — the most frequent LLM call uses the cheapest viable model.
+	•	Tool result summarization — the single highest-impact token reduction, applied before every LLM context insertion.
+	•	Circuit breakers everywhere external — the system degrades gracefully rather than cascading on tool failures.
+	•	Security by design — HMAC validation, URL whitelisting, and versioned configs are not afterthoughts.
+	•	Full observability — token cost is attributed, traced, and alerted on from day one.
+Appropriate use of this architecture:
+This design is appropriate when you have multiple users, concurrent requests, any production SLA expectation, or need cost attribution per agent. For a single-user personal assistant prototype, a simpler stateful design is acceptable. The complexity here is justified by — and only by — production requirements.

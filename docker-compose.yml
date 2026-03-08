@@ -1,0 +1,91 @@
+services:
+  # ADK Agent Application (Node.js + TypeScript)
+  adk-agent:
+    build: .
+    container_name: adk-agent
+    ports:
+      - "8000:8000"
+    environment:
+      - NODE_ENV=development
+      - PORT=8000
+      - QDRANT_URL=http://qdrant:6333
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgres://adk_user:adk_pass@postgres:5432/adk_db
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-your_api_key_here}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - .:/usr/src/app
+      - /usr/src/app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    networks:
+      - adk-network
+    restart: unless-stopped
+
+  # Message Queue & Cache (Layer 02)
+  redis:
+    image: redis:7-alpine
+    container_name: adk-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - adk-network
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Agent Configs & Bot Bindings Database (Layer 04 + Layer 01)
+  postgres:
+    image: postgres:16-alpine
+    container_name: adk-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=adk_user
+      - POSTGRES_PASSWORD=adk_pass
+      - POSTGRES_DB=adk_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./src/infrastructure/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    networks:
+      - adk-network
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U adk_user -d adk_db" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Local Intelligence Vector DB (Layer 05)
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: adk-qdrant
+    ports:
+      - "6333:6333" # REST API
+      - "6334:6334" # gRPC
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    networks:
+      - adk-network
+    restart: unless-stopped
+
+volumes:
+  qdrant_storage:
+  redis_data:
+  postgres_data:
+
+
+networks:
+  adk-network:
+    driver: bridge
